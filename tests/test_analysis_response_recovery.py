@@ -73,6 +73,17 @@ class TestAnalysisResponseRecovery(unittest.TestCase):
             ({"last_error_message": "invalid_json"}, False),
             ({"last_error_message": "LLM returned empty response"}, False),
             ({"last_error_message": "RateLimitError", "last_response_text": "invalid JSON"}, False),
+            (
+                {
+                    "last_error_message": (
+                        "Rate limit exceeded: free-models-per-day. "
+                        "Add 10 credits to unlock 1000 free model requests per day"
+                    )
+                },
+                False,
+            ),
+            ({"last_error_message": "RateLimitError: free-models-per-day"}, False),
+            ({"last_error_message": "RateLimitError: Provider returned error"}, True),
         ]
         for details, expected in cases:
             with self.subTest(details=details):

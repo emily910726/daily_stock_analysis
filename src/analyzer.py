@@ -412,9 +412,17 @@ class _AllModelsFailedError(Exception):
 
 def _is_rate_limit_error(error: _AllModelsFailedError) -> bool:
     # Include the exception class name for LiteLLM and native transport errors.
-    return error.last_response_text is None and any(
-        re.search(r"ratelimit|rate_limit|\b429\b|too many requests", str(value), re.IGNORECASE)
-        for value in (error.last_error_type, error.last_error_code, error.last_error_message)
+    # A daily quota error is not retried: no wait restores a daily allowance.
+    values = (error.last_error_type, error.last_error_code, error.last_error_message)
+    text = " ".join(str(value) for value in values if value)
+    if re.search(
+        r"free-models-per-day|per-day|daily (limit|quota|cap)|requests per day",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return error.last_response_text is None and bool(
+        re.search(r"ratelimit|rate_limit|\b429\b|too many requests", text, re.IGNORECASE)
     )
 
 
