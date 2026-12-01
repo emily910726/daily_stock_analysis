@@ -175,6 +175,7 @@ AGENT_BACKEND=auto                          # Ask-Stock Agent supports auto | li
 ## 6. Parameter Adaptation, Context Compression & Telemetry
 
 - **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`o`-series models, and repairs explicit upstream unsupported-parameter errors once per request.
+- **Stock analysis rate-limit retry**. When the model chain receives no response text and the last call is rate-limited, it waits 60 seconds by default and runs the chain once more with the same prompt. Set `LLM_RATE_LIMIT_RETRY_MAX=0` to disable the retry (maximum 1). `LLM_RATE_LIMIT_RETRY_DELAY` sets the delay in seconds.
 - **Usage HMAC & Prompt Cache** (optional): `LLM_USAGE_HMAC_SECRET` (auto-generates `.llm_usage_hmac_secret` locally when unset), `LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`, `LLM_PROMPT_CACHE_HINTS_ENABLED=false`, `LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`.
 
 ### Ask-Stock Visible Context Compression

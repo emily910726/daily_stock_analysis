@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 配置管理模块
 
 import json
 import logging
+import math
 import os
 import re
 from functools import lru_cache
@@ -1310,6 +1311,8 @@ class Config:
 
     # Unified temperature for all LLM calls (LLM_TEMPERATURE); legacy per-provider temps are fallback only
     llm_temperature: float = 0.7
+    llm_rate_limit_retry_max: int = 1
+    llm_rate_limit_retry_delay: float = 60.0
 
     # Provider prompt-cache controls. These do not control provider implicit cache.
     llm_prompt_cache_telemetry_enabled: bool = True
@@ -2052,6 +2055,13 @@ class Config:
             os.getenv('AGENT_GENERATION_BACKEND', AUTO_AGENT_BACKEND_ID).strip().lower()
             or AUTO_AGENT_BACKEND_ID
         )
+        llm_rate_limit_retry_delay = parse_env_float(
+            os.getenv("LLM_RATE_LIMIT_RETRY_DELAY"), 60.0,
+            field_name="LLM_RATE_LIMIT_RETRY_DELAY", minimum=0.0,
+        )
+        if not math.isfinite(llm_rate_limit_retry_delay):
+            logger.warning("LLM_RATE_LIMIT_RETRY_DELAY must be finite; falling back to 60 seconds")
+            llm_rate_limit_retry_delay = 60.0
         generation_backend_timeout_seconds = parse_env_int(
             os.getenv('GENERATION_BACKEND_TIMEOUT_SECONDS'),
             DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS,
@@ -2259,6 +2269,11 @@ class Config:
             litellm_model=litellm_model,
             litellm_fallback_models=litellm_fallback_models,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
+            llm_rate_limit_retry_max=parse_env_int(
+                os.getenv("LLM_RATE_LIMIT_RETRY_MAX"), 1,
+                field_name="LLM_RATE_LIMIT_RETRY_MAX", minimum=0, maximum=1,
+            ),
+            llm_rate_limit_retry_delay=llm_rate_limit_retry_delay,
             litellm_config_path=litellm_config_path,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,

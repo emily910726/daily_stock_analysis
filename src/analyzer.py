@@ -398,6 +398,7 @@ class _AllModelsFailedError(Exception):
         last_usage: Optional[Dict[str, Any]] = None,
         last_error_code: Optional[str] = None,
         last_error_message: Optional[str] = None,
+        last_error_type: Optional[str] = None,
     ):
         super().__init__(message)
         self.last_response_text = last_response_text
@@ -406,6 +407,15 @@ class _AllModelsFailedError(Exception):
         self.last_usage = last_usage or {}
         self.last_error_code = last_error_code
         self.last_error_message = last_error_message
+        self.last_error_type = last_error_type
+
+
+def _is_rate_limit_error(error: _AllModelsFailedError) -> bool:
+    # Include the exception class name for LiteLLM and native transport errors.
+    return error.last_response_text is None and any(
+        re.search(r"ratelimit|rate_limit|\b429\b|too many requests", str(value), re.IGNORECASE)
+        for value in (error.last_error_type, error.last_error_code, error.last_error_message)
+    )
 
 
 from src.utils.data_processing import normalize_report_signal_attribution
@@ -4229,6 +4239,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         last_error = None
         last_error_code: Optional[str] = None
         last_error_message: Optional[str] = None
+        last_error_type: Optional[str] = None
         last_response_text: Optional[str] = None
         last_model: Optional[str] = None
         last_provider: Optional[str] = None
@@ -4529,6 +4540,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 logger.warning("[LiteLLM] %s failed: %s", model, safe_error)
                 last_error_code = getattr(e, "error_code", None)
                 last_error_message = safe_error
+                last_error_type = type(e).__name__
                 last_error = RuntimeError(f"{type(e).__name__}: {safe_error}")
                 continue
 
@@ -4540,6 +4552,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             last_usage=last_usage,
             last_error_code=last_error_code,
             last_error_message=last_error_message,
+            last_error_type=last_error_type,
         )
 
     def generate_text(
@@ -4908,35 +4921,47 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             retry_count = 0
             max_retries = config.report_integrity_retry if config.report_integrity_enabled else 0
 
+            rate_limit_retries = getattr(config, "llm_rate_limit_retry_max", 1)
             while True:
                 start_time = time.time()
-                with _usage_recording_scope("analysis", stock_code=code) as usage_scope:
-                    try:
-                        response_text, model_used, llm_usage = self._call_litellm(
-                            current_prompt,
-                            generation_config,
-                            system_prompt=system_prompt,
-                            stream=True,
-                            stream_progress_callback=stream_progress_callback,
-                            response_validator=self._validate_json_response,
-                            audit_context=legacy_audit_context,
-                        )
-                    except _AllModelsFailedError as exc:
-                        if exc.last_response_text is not None:
-                            logger.warning(
-                                "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
-                                log_name,
-                                code,
+                for attempt in range(rate_limit_retries + 1):
+                    with _usage_recording_scope("analysis", stock_code=code) as usage_scope:
+                        try:
+                            response_text, model_used, llm_usage = self._call_litellm(
+                                current_prompt,
+                                generation_config,
+                                system_prompt=system_prompt,
+                                stream=True,
+                                stream_progress_callback=stream_progress_callback,
+                                response_validator=self._validate_json_response,
+                                audit_context=legacy_audit_context,
                             )
-                            response_text = exc.last_response_text
-                            model_used = exc.last_model
-                            llm_usage = exc.last_usage
-                        else:
-                            if usage_scope.persisted_count == 0 and exc.last_usage:
-                                usage_scope.record(exc.last_usage, exc.last_model or model_name)
-                            raise
-                    if usage_scope.persisted_count == 0:
-                        usage_scope.record(llm_usage, model_used or model_name)
+                        except _AllModelsFailedError as exc:
+                            if exc.last_response_text is not None:
+                                logger.warning(
+                                    "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
+                                    log_name,
+                                    code,
+                                )
+                                response_text = exc.last_response_text
+                                model_used = exc.last_model
+                                llm_usage = exc.last_usage
+                            else:
+                                if usage_scope.persisted_count == 0 and exc.last_usage:
+                                    usage_scope.record(exc.last_usage, exc.last_model or model_name)
+                                if attempt >= rate_limit_retries or not _is_rate_limit_error(exc):
+                                    raise
+                                raise_if_stock_cancelled()
+                                delay = getattr(config, "llm_rate_limit_retry_delay", 60.0)
+                                logger.warning(
+                                    "[LLM Rate Limit] %s: retry %d/%d in %.1f seconds",
+                                    code, attempt + 1, rate_limit_retries, delay,
+                                )
+                                time.sleep(delay)
+                                continue
+                        if usage_scope.persisted_count == 0:
+                            usage_scope.record(llm_usage, model_used or model_name)
+                    break
                 elapsed = time.time() - start_time
 
                 # 记录响应信息
@@ -6056,41 +6081,101 @@ Output the complete Decision Dashboard in JSON format."""
         apply_placeholder_fill(result, missing_fields)
 
     def _extract_analysis_json_object(self, response_text: str) -> Tuple[str, Dict[str, Any]]:
-        """Extract the single allowed JSON object from an LLM response."""
-
-        text = response_text or ""
-        stripped = text.strip()
-        if not stripped:
+        """Select a parser-compatible JSON object from an analysis response."""
+        text = (response_text or "").strip()
+        if not text:
             raise ValueError("empty_response")
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if not isinstance(data, dict):
+                raise TypeError("json_root_not_object")
+            self._validate_analysis_minimal_contract(data)
+            return text, data
 
         fence_pattern = re.compile(
             r"```[ \t]*(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n?(?P<body>.*?)```",
             flags=re.DOTALL,
         )
-        fenced_matches = list(fence_pattern.finditer(text))
-        if len(fenced_matches) > 1:
-            raise ValueError("ambiguous_json")
-        if len(fenced_matches) == 1:
-            match = fenced_matches[0]
-            outside = (text[:match.start()] + text[match.end():]).strip()
-            if outside:
-                raise ValueError("ambiguous_json")
-            fence_lang = (match.group("lang") or "").strip().lower()
-            if fence_lang not in {"", "json"}:
-                raise ValueError("ambiguous_json")
-            json_str = match.group("body").strip()
-            data = self._load_analysis_json_candidate(json_str)
-            return json_str, data
-        if "```" in text:
+        fences = list(fence_pattern.finditer(text))
+        if fences:
+            for index, match in enumerate(fences, 1):
+                if match.group("lang").lower() not in {"", "json"}:
+                    continue
+                candidate = match.group("body").strip()
+                try:
+                    data = self._load_analysis_json_candidate(candidate)
+                    self._validate_analysis_minimal_contract(data)
+                except (ValueError, TypeError, GenerationError):
+                    continue
+                if (text[:match.start()] + text[match.end():]).strip():
+                    logger.info(
+                        "[LLM JSON] Selected fence %d/%d and ignored content outside it",
+                        index, len(fences),
+                    )
+                return candidate, data
             raise ValueError("ambiguous_json")
 
-        try:
-            data = self._load_analysis_json_candidate(stripped)
-        except json.JSONDecodeError as exc:
-            if self._contains_embedded_json_object(text):
-                raise ValueError("ambiguous_json") from exc
-            raise
-        return stripped, data
+        decoder = json.JSONDecoder()
+        candidates = []
+        count = 0
+        cursor = 0
+        while (start := text.find("{", cursor)) != -1:
+            try:
+                _, end = decoder.raw_decode(text, start)
+            except json.JSONDecodeError:
+                end = self._find_json_candidate_end(text[start:])
+                if end is None:
+                    cursor = start + 1
+                    continue
+                end += start
+            cursor = end
+            candidate = text[start:end]
+            try:
+                data = self._load_analysis_json_candidate(candidate)
+            except (ValueError, TypeError):
+                continue
+            if start == 0 and end == len(text):
+                self._validate_analysis_minimal_contract(data)
+                return candidate, data
+            count += 1
+            try:
+                self._validate_analysis_minimal_contract(data)
+            except GenerationError:
+                continue
+            candidates.append((count, candidate, data))
+
+        if not candidates:
+            raise ValueError("ambiguous_json" if count else "invalid_json")
+        index, candidate, data = max(
+            candidates,
+            key=lambda item: (len(self._ANALYSIS_MINIMAL_KEYS.intersection(item[2])), len(item[1])),
+        )
+        logger.info(
+            "[LLM JSON] Selected object %d/%d and ignored surrounding text or other objects",
+            index, count,
+        )
+        return candidate, data
+
+    @staticmethod
+    def _find_json_candidate_end(text: str) -> Optional[int]:
+        """Find the balanced span to pass to repair when raw decoding fails."""
+        depth = 0
+        tokens = re.finditer(
+            r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/|[{}]",
+            text, re.DOTALL,
+        )
+        for token in tokens:
+            if token.group() == "{":
+                depth += 1
+            elif token.group() == "}":
+                depth -= 1
+                if depth == 0:
+                    return token.end()
+        return None
 
     def _load_analysis_json_candidate(self, json_str: str) -> Dict[str, Any]:
         """Parse one already-selected JSON candidate, repairing common LLM JSON drift."""
@@ -6113,23 +6198,13 @@ Output the complete Decision Dashboard in JSON format."""
             raise TypeError("json_root_not_object")
         return data
 
-    @staticmethod
-    def _contains_embedded_json_object(text: str) -> bool:
-        decoder = json.JSONDecoder()
-        count = 0
-        for index, char in enumerate(text):
-            if char != "{":
-                continue
-            try:
-                _obj, end = decoder.raw_decode(text[index:])
-            except json.JSONDecodeError:
-                continue
-            count += 1
-            before = text[:index].strip()
-            after = text[index + end:].strip()
-            if count > 1 or before or after:
-                return True
-        return False
+    _ANALYSIS_MINIMAL_KEYS = {
+        "sentiment_score",
+        "trend_prediction",
+        "operation_advice",
+        "analysis_summary",
+        "dashboard",
+    }
 
     def _validate_analysis_minimal_contract(self, data: Dict[str, Any]) -> None:
         try:
@@ -6139,14 +6214,7 @@ Output the complete Decision Dashboard in JSON format."""
                 "AnalysisReportSchema validation failed; continuing with raw parser contract: %s",
                 str(exc)[:200],
             )
-        minimal_keys = {
-            "sentiment_score",
-            "trend_prediction",
-            "operation_advice",
-            "analysis_summary",
-            "dashboard",
-        }
-        if not any(key in data for key in minimal_keys):
+        if not self._ANALYSIS_MINIMAL_KEYS.intersection(data):
             raise self._generation_validation_error(
                 GenerationErrorCode.SCHEMA_VALIDATION_FAILED,
                 reason="minimal_contract_failed",
@@ -6155,7 +6223,7 @@ Output the complete Decision Dashboard in JSON format."""
         if "sentiment_score" in data:
             try:
                 int(data.get("sentiment_score", 50))
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise self._generation_validation_error(
                     GenerationErrorCode.SCHEMA_VALIDATION_FAILED,
                     reason="parser_contract_failed",
@@ -6204,10 +6272,9 @@ Output the complete Decision Dashboard in JSON format."""
             )
             try:
                 _json_str, data = self._extract_analysis_json_object(response_text)
-                self._validate_analysis_minimal_contract(data)
             except Exception as exc:
                 logger.warning(
-                    "Could not extract unique valid JSON from response, marking parse failed: %s",
+                    "Could not extract valid analysis JSON from response, marking parse failed: %s",
                     exc,
                 )
                 return self._parse_text_response(response_text, code, name)
@@ -6322,28 +6389,18 @@ Output the complete Decision Dashboard in JSON format."""
         as a model failure and triggers fallback to the next configured model.
 
         Raises:
-            GenerationError: if the response has no unique parser-compatible
-                JSON object, the selected JSON candidate cannot be parsed, or
-                the parsed object cannot satisfy the minimal parser contract.
+            GenerationError: if no JSON object satisfies the parser contract.
         """
         try:
-            _json_str, data = self._extract_analysis_json_object(text)
+            self._extract_analysis_json_object(text)
+        except GenerationError:
+            raise
         except ValueError as exc:
             reason = str(exc) or "invalid_json"
-            if reason == "ambiguous_json":
-                message = "JSON source is ambiguous"
-            else:
-                message = "No unique JSON object found in LLM response"
             raise self._generation_validation_error(
                 GenerationErrorCode.INVALID_JSON,
                 reason=reason,
-                message=message,
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise self._generation_validation_error(
-                GenerationErrorCode.INVALID_JSON,
-                reason="invalid_json",
-                message=str(exc)[:200],
+                message="No usable analysis JSON object found in LLM response",
             ) from exc
         except Exception as exc:
             raise self._generation_validation_error(
@@ -6352,8 +6409,7 @@ Output the complete Decision Dashboard in JSON format."""
                 message=str(exc)[:200],
             ) from exc
 
-        self._validate_analysis_minimal_contract(data)
-    
+
     def _parse_text_response(
         self, 
         response_text: str, 
